@@ -12,36 +12,24 @@ public sealed class DurableTransferService
         _journal = journal;
     }
 
+    // Recovery sætter before image tilbage for hver åben transaktion.
+    // Den globale lås betyder, at højst én transaktion kan være åben ved et crash.
     public void Recover(IDictionary<string, Account> accounts)
     {
         if (_journal is null) return;
 
-        var pending = _journal.GetUncommittedTransfers();
-        if (pending.Count == 0) return;
-
         lock (_gate)
         {
-            foreach (var tx in pending)
+            foreach (var tx in _journal.GetUncommittedTransfers())
             {
-                if (!accounts.TryGetValue(tx.FromId, out var fromAccount) ||
-                    !accounts.TryGetValue(tx.ToId, out var toAccount))
-                {
-                    continue;
-                }
+                if (accounts.TryGetValue(tx.FromId, out var from))
+                    from.Restore(tx.FromBefore);
 
-                // Simpel kompensation for prototype:
-                // Hvis hævningen blev gemt på disk før crash, er fromAccount trukket tx.Amount,
-                // mens toAccount endnu ikke har modtaget tx.Amount.
-                // Vi kompenserer ved at føre tx.Amount tilbage til fromAccount.
-                var expectedTotal = 2000m; // eller beregn ud fra kendt tilstand / gem før-saldo i loggen
-                if (fromAccount.Balance + toAccount.Balance < expectedTotal)
-                {
-                    fromAccount.Adjust(tx.Amount);
-                    _store.Save(accounts.Values);
-                }
+                if (accounts.TryGetValue(tx.ToId, out var to))
+                    to.Restore(tx.ToBefore);
 
-                // Markér som håndteret/afsluttet i loggen
-                _journal.AppendCommit(Guid.ParseExact(tx.TxId, "N"));
+                _store.Save(accounts.Values);
+                _journal.AppendAbort(Guid.ParseExact(tx.TxId, "N"));
             }
         }
     }
@@ -56,24 +44,31 @@ public sealed class DurableTransferService
         lock (_gate)
         {
             var txId = Guid.NewGuid();
-            _journal?.AppendBegin(txId, from.Id, to.Id, amount);
+            _journal?.AppendBegin(txId, from.Id, to.Id, amount, from.Balance, to.Balance);
 
             var transfer = new CompositeCommand(
                 afterStepExecuted: stepIndex =>
                 {
-                    // 5a: Gem saldoerne efter hver operation
                     _store.Save(allAccounts.Values);
 
-                    // Simuler hårdt crash lige efter hævningen (step 0) og før indbetalingen (step 1)
                     if (failAfterWithdraw && stepIndex == 0)
-                    {
                         Environment.FailFast("Simuleret crash efter hævning og før indbetaling!");
-                    }
                 },
                 new WithdrawCommand(from, amount),
                 new DepositCommand(to, amount));
 
-            transfer.Execute();
+            try
+            {
+                transfer.Execute();
+            }
+            catch
+            {
+                // Rollback i hukommelsen skal også gemmes på disk, ellers divergerer de
+                _store.Save(allAccounts.Values);
+                _journal?.AppendAbort(txId);
+                throw;
+            }
+
             _store.Save(allAccounts.Values);
             _journal?.AppendCommit(txId);
         }

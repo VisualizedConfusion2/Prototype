@@ -12,3 +12,4 @@ C:\Users\theod\RiderProjects\Prototype\obj\Debug\net10.0\refint\Prototype.dll
 C:\Users\theod\RiderProjects\Prototype\obj\Debug\net10.0\Prototype.pdb
 C:\Users\theod\RiderProjects\Prototype\obj\Debug\net10.0\Prototype.genruntimeconfig.cache
 C:\Users\theod\RiderProjects\Prototype\obj\Debug\net10.0\ref\Prototype.dll
+C:\Users\theod\RiderProjects\Prototype\obj\Debug\net10.0\Prototype.sourcelink.json

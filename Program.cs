@@ -3,6 +3,7 @@
 internal enum RunMode
 {
     InMemoryScenarios,
+    Concurrency,
     Crash5A,
     Recover5A,
     Crash5B,
@@ -11,19 +12,27 @@ internal enum RunMode
 
 internal static class Program
 {
-    // hardcoded værdi der kan skiftes hurtigt til pro
-    private static readonly RunMode Mode = RunMode.Crash5B;
+    // Standard hvis der ikke gives et argument, fx: dotnet run -- Concurrency
+    private static readonly RunMode DefaultMode = RunMode.Concurrency;
 
     private const string File5A = "balances-5a.json";
     private const string Balances5B = "balances-5b.json";
     private const string Journal5B = "wal-5b.log";
 
-    private static void Main()
+    private static void Main(string[] args)
     {
-        switch (Mode)
+        var mode = args.Length > 0
+            ? Enum.Parse<RunMode>(args[0], ignoreCase: true)
+            : DefaultMode;
+
+        switch (mode)
         {
             case RunMode.InMemoryScenarios:
                 RunInMemoryScenarios();
+                break;
+
+            case RunMode.Concurrency:
+                RunConcurrency();
                 break;
 
             case RunMode.Crash5A:
@@ -104,6 +113,19 @@ internal static class Program
         Scenario5_Concurrency(useLock: true);
     }
 
+    private static void RunConcurrency()
+    {
+        // Eksperiment 4 (original, 1000 kr. pr. konto, 6 serier af 200 kørsler)
+        Scenario5_Concurrency(useLock: false);
+        Scenario5_Concurrency(useLock: true);
+
+        // Eksperiment 4b (ny): lav saldo, så InsufficientFunds-tjekket bliver udfordret
+        Scenario6_LowBalance(useLock: false, startTogether: false);
+        Scenario6_LowBalance(useLock: true, startTogether: false);
+        Scenario6_LowBalance(useLock: false, startTogether: true);
+        Scenario6_LowBalance(useLock: true, startTogether: true);
+    }
+
     // Eksperiment 1a: normal gennemførelse
     private static void Scenario1_NormalTransfer()
     {
@@ -161,30 +183,108 @@ internal static class Program
         Console.WriteLine($"[4] Invariant brudt {violations} gange ud af 1000 (forventet 0)");
     }
 
-    // Eksperiment 4: samtidige overførsler med og uden lock
+    // Eksperiment 4: samtidige overførsler med og uden lock, 6 serier af 200 kørsler
     private static void Scenario5_Concurrency(bool useLock)
     {
-        const int runs = 200;
-        int broken = 0;
+        const int series = 6;
+        const int runsPerSeries = 200;
         var service = new TransferService();
 
-        for (int r = 0; r < runs; r++)
+        int brokenTotal = 0;
+        int negativeTotal = 0;
+        var brokenPerSeries = new List<int>();
+
+        for (int s = 0; s < series; s++)
         {
-            var a = new Account("A", 1000);
-            var b = new Account("B", 1000);
+            int broken = 0;
 
-            var tasks = Enumerable.Range(0, 100)
-                .Select(_ => Task.Run(() =>
-                {
-                    try { service.Transfer(a, b, 1, useLock); }
-                    catch (InsufficientFundsException) { }
-                }))
-                .ToArray();
+            for (int r = 0; r < runsPerSeries; r++)
+            {
+                var a = new Account("A", 1000);
+                var b = new Account("B", 1000);
 
-            Task.WaitAll(tasks);
+                var tasks = Enumerable.Range(0, 100)
+                    .Select(_ => Task.Run(() =>
+                    {
+                        try { service.Transfer(a, b, 1, useLock); }
+                        catch (InsufficientFundsException) { }
+                    }))
+                    .ToArray();
 
-            if (a.Balance + b.Balance != 2000 || a.Balance < 0) broken++;
+                Task.WaitAll(tasks);
+
+                bool sumBroken = a.Balance + b.Balance != 2000;
+                bool negative = a.Balance < 0 || b.Balance < 0;
+                if (sumBroken) broken++;
+                if (negative) negativeTotal++;
+            }
+
+            brokenPerSeries.Add(broken);
+            brokenTotal += broken;
         }
-        Console.WriteLine($"[5] Lock={useLock}: invariant brudt i {broken} af {runs} kørsler");
+
+        Console.WriteLine(
+            $"[5] Lock={useLock}: invariant brudt i {brokenTotal} af {series * runsPerSeries} kørsler " +
+            $"(pr. serie: {string.Join(", ", brokenPerSeries)}), negative saldi: {negativeTotal}");
+    }
+
+    // Eksperiment 4b: lav saldo. A har 50 kr., der gøres 100 forsøg á 1 kr.,
+    // så højst 50 må lykkes. Hvis check-then-act fejler, lykkes flere end 50,
+    // og A kan blive negativ.
+    private static void Scenario6_LowBalance(bool useLock, bool startTogether)
+    {
+        const int series = 6;
+        const int runsPerSeries = 200;
+        const int tasksPerRun = 100;
+        const int startBalance = 50;
+        var service = new TransferService();
+
+        int runs = 0;
+        int negativeRuns = 0;
+        int overdrawnRuns = 0;
+        int sumBrokenRuns = 0;
+        int maxSuccessesPerRun = 0;
+        decimal minA = decimal.MaxValue;
+
+        for (int s = 0; s < series; s++)
+        {
+            for (int r = 0; r < runsPerSeries; r++)
+            {
+                var a = new Account("A", startBalance);
+                var b = new Account("B", 0);
+                var gate = new ManualResetEventSlim(false);
+                int ok = 0;
+
+                var tasks = Enumerable.Range(0, tasksPerRun)
+                    .Select(_ => Task.Run(() =>
+                    {
+                        if (startTogether) gate.Wait();
+                        try
+                        {
+                            service.Transfer(a, b, 1, useLock);
+                            Interlocked.Increment(ref ok);
+                        }
+                        catch (InsufficientFundsException) { }
+                    }))
+                    .ToArray();
+
+                gate.Set();
+                Task.WaitAll(tasks);
+
+                runs++;
+                if (a.Balance < 0) negativeRuns++;
+                if (ok > startBalance) overdrawnRuns++;
+                if (a.Balance + b.Balance != startBalance) sumBrokenRuns++;
+                if (a.Balance < minA) minA = a.Balance;
+                if (ok > maxSuccessesPerRun) maxSuccessesPerRun = ok;
+            }
+        }
+
+        Console.WriteLine(
+            $"[6] Lock={useLock}, startTogether={startTogether}: " +
+            $"negativ saldo i {negativeRuns} af {runs} kørsler, " +
+            $"flere end {startBalance} gennemførte i {overdrawnRuns}, " +
+            $"sum brudt i {sumBrokenRuns}, min. saldo A={minA}, " +
+            $"max. gennemførte pr. kørsel={maxSuccessesPerRun} (forventet {startBalance})");
     }
 }
