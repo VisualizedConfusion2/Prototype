@@ -13,7 +13,7 @@ internal enum RunMode
 internal static class Program
 {
     // Standard hvis der ikke gives et argument, fx: dotnet run -- Concurrency
-    private static readonly RunMode DefaultMode = RunMode.Concurrency;
+    private static readonly RunMode DefaultMode = RunMode.Recover5B;
 
     private const string File5A = "balances-5a.json";
     private const string Balances5B = "balances-5b.json";
